@@ -5,8 +5,14 @@ import { segments, estimateSeconds, fmtDuration, safeName, wordCount } from './t
 const $ = (id) => document.getElementById(id);
 const setText = (id, t) => { $(id).textContent = t; };
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const settings = Object.assign({ speed: 1, voice: 'af_heart', engine: 'auto' }, JSON.parse(localStorage.getItem('pr-settings') || '{}'));
+const settings = Object.assign({ speed: 1, voice: 'af_heart', engine: 'auto', quality: 'best' }, JSON.parse(localStorage.getItem('pr-settings') || '{}'));
 const saveSettings = () => localStorage.setItem('pr-settings', JSON.stringify(settings));
+// Crash memory: iPhones can kill a tab that runs out of memory without any error. 'pr-try' is set
+// once the model file is downloaded and cleared after the first sentence is spoken; if it is still
+// set at the next start, that engine and quality crashed this device, so it is skipped from now on.
+const avoid = JSON.parse(localStorage.getItem('pr-avoid') || '[]');
+{ const t = localStorage.getItem('pr-try'); if (t) { if (!avoid.includes(t)) avoid.push(t); localStorage.setItem('pr-avoid', JSON.stringify(avoid)); localStorage.removeItem('pr-try'); } }
+let tryKey = null;
 
 // ---------- storage ----------
 const dbp = new Promise((res, rej) => {
@@ -36,7 +42,7 @@ const dlFiles = new Map();
 function rtf() { return genSecs > 0.5 ? audioSecs / genSecs : null; }
 function showSpeed() {
   const r = rtf();
-  setText('rtf', r ? `Speaking ${r.toFixed(1)}× faster than real time` : '');
+  setText('rtf', !r ? '' : r >= 1 ? `Speaking ${r.toFixed(1)}× faster than real time` : `Speaking at ${r.toFixed(1)}× real-time speed`);
 }
 function startWorker() {
   if (worker) return;
@@ -48,8 +54,10 @@ function startWorker() {
       $('dlBar').hidden = false; $('dlFill').style.width = (t ? (l / t) * 100 : 0) + '%';
       setText('engineInfo', `Downloading the voice model: ${(l / 1048576).toFixed(0)} of ${(t / 1048576).toFixed(0)} MB`);
     } else if (m.type === 'ready') {
-      modelReady = true; engineName = m.engine; $('dlBar').hidden = true;
-      setText('engineInfo', `Kokoro on ${m.engine}${m.engine === 'CPU' && m.threads > 1 ? ` (${m.threads} threads)` : ''}`);
+      modelReady = true; engineName = `${m.engine} · ${m.qualityLabel}${m.engine === 'CPU' && m.threads > 1 ? ` (${m.threads} threads)` : ''}`; $('dlBar').hidden = true;
+      setText('engineInfo', `Kokoro on ${engineName}`);
+    } else if (m.type === 'trying') {
+      tryKey = m.key; localStorage.setItem('pr-try', m.key);
     } else if (m.type === 'note') {
       setText('engineInfo', m.text);
     } else if (m.type === 'fatal') {
@@ -58,18 +66,19 @@ function startWorker() {
     } else if (m.type === 'audio' || m.type === 'error') {
       const p = pending.get(m.id); if (!p) return; pending.delete(m.id);
       if (m.type === 'error') { p.reject(new Error(m.message)); return; }
+      if (tryKey) { localStorage.removeItem('pr-try'); tryKey = null; }
       audioSecs += m.pcm.length / m.sr; genSecs += m.genSecs; showSpeed();
       p.resolve({ pcm: m.pcm, sr: m.sr });
     }
   };
   worker.onerror = (e) => showErr('readErr', 'The voice engine stopped: ' + (e.message || 'unknown error') + '. Reload the page to try again.');
-  worker.postMessage({ type: 'load', engine: settings.engine });
+  worker.postMessage({ type: 'load', engine: settings.engine, quality: settings.quality, avoid });
 }
 function gen(text, voice, priority = 'high') {
   startWorker();
   const id = nextId++;
   const promise = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
-  worker.postMessage({ type: 'gen', id, text, voice, priority, engine: settings.engine });
+  worker.postMessage({ type: 'gen', id, text, voice, priority, engine: settings.engine, quality: settings.quality, avoid });
   return { id, promise };
 }
 function cancel(ids) {
@@ -307,10 +316,13 @@ if ('mediaSession' in navigator) {
 }
 
 // Settings
-$('speed').value = String(settings.speed); $('voice').value = settings.voice; $('engine').value = settings.engine;
+$('speed').value = String(settings.speed); $('voice').value = settings.voice; $('engine').value = settings.engine; $('quality').value = settings.quality;
 $('speed').addEventListener('change', (e) => { settings.speed = Number(e.target.value); saveSettings(); audio.playbackRate = settings.speed; if (book) renderNow(); });
 $('voice').addEventListener('change', (e) => { settings.voice = e.target.value; saveSettings(); if (book) jump(ch, seg); });
-$('engine').addEventListener('change', (e) => { settings.engine = e.target.value; saveSettings(); savePos(); setTimeout(() => location.reload(), 500); });
+// Choosing an engine or quality by hand gives every option another try, then reloads to apply it.
+const applyEngine = (key) => (e) => { settings[key] = e.target.value; saveSettings(); localStorage.removeItem('pr-avoid'); localStorage.removeItem('pr-try'); savePos(); setTimeout(() => location.reload(), 500); };
+$('engine').addEventListener('change', applyEngine('engine'));
+$('quality').addEventListener('change', applyEngine('quality'));
 
 // ---------- downloads ----------
 let exporting = false, exportStop = false;

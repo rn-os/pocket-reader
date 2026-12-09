@@ -11,7 +11,7 @@ Turn a book or document into audio you can listen to, right in the browser. It r
 3. Press **Play**. It speaks a few sentences ahead of you, remembers where you stopped, and has speed (0.8× to 2.5×), voice and chapter controls.
 4. **Download as audio files** makes an MP3 per chapter to play in any app, offline.
 
-The first Play downloads the voice model once: about 90 MB for the CPU engine (phones), or about 330 MB for the faster GPU engine (computers with WebGPU). After that it works offline.
+The first Play downloads the best-quality voice model once (about 310 MB). After that it works offline. Under **Advanced** you can pick a smaller model (about 160 MB, nearly the same sound, or about 90 MB, slower and rougher) or force the CPU or GPU engine. If the best model is too much for a device, the app steps down to a smaller one by itself.
 
 ## Speed
 

@@ -33,35 +33,62 @@ function threadCount() {
 }
 configureOnnx();
 
-let tts = null, loading = null, engine = null;
+let tts = null, loading = null, engine = null, quality = null;
 const high = [], low = [];
 let busy = false;
 
-async function load(want) {
+// Model precision, best first. On the CPU engine full precision (fp32) measured both the best-sounding
+// and the fastest; fp16 is nearly identical at half the download; q8 is the smallest but slowest and
+// audibly rougher. The GPU engine runs fp32.
+const LADDER = { best: ['fp32', 'fp16', 'q8'], balanced: ['fp16', 'q8'], small: ['q8'] };
+const LABEL = { fp32: 'Best quality', fp16: 'Balanced', q8: 'Small download' };
+
+// want: 'auto' | 'gpu' | 'cpu'. qual: 'best' | 'balanced' | 'small'.
+// avoid: ['GPU:fp32', 'CPU:fp32', ...], combinations that crashed this device before.
+async function load(want, qual, avoid) {
   if (tts) return engine;
   if (loading) return loading;
+  avoid = new Set(avoid || []);
   loading = (async () => {
+    let attempt = null;
     const progress = (p) => {
       if (p.status === 'progress' && p.total) self.postMessage({ type: 'progress', file: p.file, loaded: p.loaded, total: p.total });
+      // The model file is downloaded: from here the device has to hold it in memory.
+      if (p.status === 'done' && attempt && /^onnx\//.test(p.file || '')) self.postMessage({ type: 'trying', key: attempt });
     };
+    const steps = LADDER[qual] || LADDER.best;
     let useGpu = false;
-    if (want !== 'cpu' && 'gpu' in navigator) {
+    if (want !== 'cpu' && !avoid.has('GPU:fp32') && 'gpu' in navigator) {
       try { useGpu = !!(await navigator.gpu.requestAdapter()); } catch (e) { useGpu = false; }
     }
     if (useGpu) {
       try {
+        attempt = 'GPU:fp32';
         tts = await KokoroTTS.from_pretrained(MODEL, { dtype: 'fp32', device: 'webgpu', progress_callback: progress });
-        engine = 'GPU';
+        engine = 'GPU'; quality = 'fp32';
       } catch (e) {
         self.postMessage({ type: 'note', text: 'The GPU engine didn’t start here, so I’m using the CPU engine.' });
         tts = null;
       }
     }
+    let lastErr = null;
     if (!tts) {
       configureOnnx();
-      tts = await KokoroTTS.from_pretrained(MODEL, { dtype: 'q8', device: 'wasm', progress_callback: progress });
-      engine = 'CPU';
+      const tries = steps.filter((d) => !avoid.has('CPU:' + d));
+      if (!tries.length) tries.push(steps[steps.length - 1]);
+      for (const dtype of tries) {
+        try {
+          attempt = 'CPU:' + dtype;
+          tts = await KokoroTTS.from_pretrained(MODEL, { dtype, device: 'wasm', progress_callback: progress });
+          engine = 'CPU'; quality = dtype;
+          break;
+        } catch (e) {
+          lastErr = e; tts = null;
+          if (dtype !== tries[tries.length - 1]) self.postMessage({ type: 'note', text: `${LABEL[dtype]} didn’t fit on this device, trying a smaller voice model…` });
+        }
+      }
     }
+    if (!tts) throw lastErr || new Error('The voice model could not start.');
     return engine;
   })();
   try { return await loading; } finally { loading = null; }
@@ -93,8 +120,8 @@ self.onmessage = async (e) => {
   const m = e.data;
   if (m.type === 'load') {
     try {
-      const eng = await load(m.engine);
-      self.postMessage({ type: 'ready', engine: eng, threads: threadCount(), isolated: !!self.crossOriginIsolated });
+      const eng = await load(m.engine, m.quality, m.avoid);
+      self.postMessage({ type: 'ready', engine: eng, threads: threadCount(), quality, qualityLabel: LABEL[quality], key: engine + ':' + quality, isolated: !!self.crossOriginIsolated });
     } catch (err) {
       self.postMessage({ type: 'fatal', message: err && err.message ? err.message : String(err) });
     }
@@ -102,7 +129,7 @@ self.onmessage = async (e) => {
     const job = { id: m.id, text: m.text, voice: m.voice, cancelled: false };
     jobs.set(m.id, job);
     (m.priority === 'low' ? low : high).push(job);
-    if (!tts) { try { await load(m.engine); } catch (err) { self.postMessage({ type: 'error', id: m.id, message: String(err && err.message || err) }); return; } }
+    if (!tts) { try { await load(m.engine, m.quality, m.avoid); } catch (err) { self.postMessage({ type: 'error', id: m.id, message: String(err && err.message || err) }); return; } }
     pump();
   } else if (m.type === 'cancel') {
     for (const id of m.ids) { const j = jobs.get(id); if (j) j.cancelled = true; jobs.delete(id); }

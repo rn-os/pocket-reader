@@ -93,7 +93,7 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
 
     <section class="card err" id="homeErr" hidden></section>
 
-    <p class="small">The first time you press play, the voice model downloads once (about 90 MB, or about 330 MB for the faster GPU engine on a computer), so use Wi‑Fi. After that it works offline.</p>
+    <p class="small">The first time you press play, the best-quality voice model downloads once (about 310 MB), so use Wi‑Fi. After that it works offline.</p>
     <p class="small">To install on iPhone: in Safari tap Share, then Add to Home Screen.</p>
     <p class="small">Voice: <a href="https://huggingface.co/hexgrad/Kokoro-82M">Kokoro-82M</a> by hexgrad, Apache 2.0. <a href="https://github.com/rn-os/pocket-reader">Source</a>.</p>
   </section>
@@ -141,13 +141,23 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
           <option value="bm_fable">Fable (British)</option>
         </select></label>
       </div>
-      <label class="lbl" for="engine" style="display:block;margin:14px 0 6px">Engine</label>
-      <select id="engine">
-        <option value="auto">Automatic (GPU on computers, CPU on phones)</option>
-        <option value="gpu">GPU (fastest; bigger download)</option>
-        <option value="cpu">CPU (smaller download; works everywhere)</option>
-      </select>
-      <p class="hint">Changing the voice or engine applies from the next sentence. Engine changes reload the page.</p>
+      <details style="margin-top:14px">
+        <summary>Advanced</summary>
+        <label class="lbl" for="quality" style="display:block;margin:10px 0 6px">Voice quality</label>
+        <select id="quality">
+          <option value="best">Best (310 MB)</option>
+          <option value="balanced">Balanced (160 MB)</option>
+          <option value="small">Small (90 MB)</option>
+        </select>
+        <label class="lbl" for="engine" style="display:block;margin:14px 0 6px">Engine</label>
+        <select id="engine">
+          <option value="auto">Automatic (recommended)</option>
+          <option value="gpu">GPU when available</option>
+          <option value="cpu">CPU only</option>
+        </select>
+        <p class="hint">Best sounds best and is usually fastest. Balanced sounds nearly the same. Small is slower and rougher. Changing these reloads the page and may download a different voice model. If a setting is too much for this device, it steps down on its own.</p>
+      </details>
+      <p class="hint">Changing the voice applies from the next sentence.</p>
     </section>
 
     <section class="card">
