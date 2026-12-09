@@ -21,10 +21,12 @@ const LADDERS = { best: ['fp32', 'fp16', 'q8'], balanced: ['fp16', 'q8'], small:
 // start, that model is skipped from then on. (On computers only a crash after the download counts,
 // so closing the tab mid-download doesn't lower the quality.)
 const avoid = JSON.parse(localStorage.getItem('pr-avoid') || '[]');
-let crashedBefore = false;
+let crashedBefore = null; // the engine and model that crashed this device last time, if any
 {
   let t = null; try { t = JSON.parse(localStorage.getItem('pr-try') || 'null'); } catch (e) {}
-  if (t && t.key && (isPhone || t.phase === 'loading')) { if (!avoid.includes(t.key)) avoid.push(t.key); crashedBefore = true; localStorage.setItem('pr-avoid', JSON.stringify(avoid)); }
+  if (t && t.key && (isPhone || t.phase === 'loading')) { if (!avoid.includes(t.key)) avoid.push(t.key); crashedBefore = t.key;
+    // The GPU engine crashed: go back to Automatic, which on phones is the CPU engine.
+    if (t.key.startsWith('GPU:') && settings.engine === 'gpu') { settings.engine = 'auto'; saveSettings(); } localStorage.setItem('pr-avoid', JSON.stringify(avoid)); }
   localStorage.removeItem('pr-try');
 }
 function plan() {
@@ -113,7 +115,7 @@ function onMainMsg(m) {
   } else if (m.type === 'ready') {
     modelReady = true; $('dlBar').hidden = true;
     engineName = `${m.engine} · ${m.qualityLabel}${m.engine === 'CPU' && m.threads > 1 ? ` (${m.threads} threads)` : ''}`;
-    setText('engineInfo', crashedBefore ? `Kokoro on ${engineName}. The bigger voice model was too much for this device last time, so I’m using this one.` : `Kokoro on ${engineName}`);
+    setText('engineInfo', !crashedBefore ? `Kokoro on ${engineName}` : crashedBefore.startsWith('GPU:') ? `Kokoro on ${engineName}. The GPU engine was too much for this device last time, so I’m using the CPU engine.` : `Kokoro on ${engineName}. The bigger voice model was too much for this device last time, so I’m using this one.`);
   } else if (m.type === 'note') {
     setText('engineInfo', m.text);
   } else if (m.type === 'fatal') {
