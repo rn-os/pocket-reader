@@ -2,7 +2,7 @@
 // 1. Offline: page files network first (so updates arrive), runtime files cache first.
 // 2. Cross-origin isolation: adds COOP/COEP headers (GitHub Pages can't), so the CPU voice engine
 //    can use several cores. The voice model itself is cached by the voice library, not here.
-const SHELL = 'pr-shell-v3', BIG = 'pr-big-v1';
+const SHELL = 'pr-shell-v4', BIG = 'pr-big-v2';
 const SHELL_FILES = ['./', 'index.html', 'app.js', 'parse.js', 'text.js', 'tts-worker.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 const RUNTIME_FILES = ['vendor/kokoro.web.js', 'vendor/ort-wasm-simd-threaded.jsep.mjs', 'vendor/ort-wasm-simd-threaded.jsep.wasm', 'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/jszip.min.js', 'vendor/lame.min.js'];
 

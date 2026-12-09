@@ -5,13 +5,37 @@ import { segments, estimateSeconds, fmtDuration, safeName, wordCount } from './t
 const $ = (id) => document.getElementById(id);
 const setText = (id, t) => { $(id).textContent = t; };
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const settings = Object.assign({ speed: 1, voice: 'af_heart', engine: 'auto', quality: 'best' }, JSON.parse(localStorage.getItem('pr-settings') || '{}'));
+const isPhone = isIOS || /Android/i.test(navigator.userAgent);
+const settings = Object.assign({ speed: 1, voice: 'af_heart', engine: 'auto', quality: 'auto' }, JSON.parse(localStorage.getItem('pr-settings') || '{}'));
+// Settings from before 'Automatic' quality existed go back to the defaults for engine and quality.
+if (settings.v !== 2) { settings.v = 2; settings.engine = 'auto'; settings.quality = 'auto'; localStorage.removeItem('pr-avoid'); }
 const saveSettings = () => localStorage.setItem('pr-settings', JSON.stringify(settings));
-// Crash memory: iPhones can kill a tab that runs out of memory without any error. 'pr-try' is set
-// once the model file is downloaded and cleared after the first sentence is spoken; if it is still
-// set at the next start, that engine and quality crashed this device, so it is skipped from now on.
+saveSettings();
+
+// Which voice model to try, best first. Phones use the CPU engine. Best needs about 1.4 GB while
+// loading, which some phones can't give a page: if it crashes, the crash memory below makes the
+// next Play use Balanced (about 0.9 GB), then Small.
+const LADDERS = { best: ['fp32', 'fp16', 'q8'], balanced: ['fp16', 'q8'], small: ['q8'] };
+// Crash memory: a phone can close a page that runs out of memory without any error. 'pr-try' is set
+// when a model starts downloading and cleared once it has spoken; if it is still set at the next
+// start, that model is skipped from then on. (On computers only a crash after the download counts,
+// so closing the tab mid-download doesn't lower the quality.)
 const avoid = JSON.parse(localStorage.getItem('pr-avoid') || '[]');
-{ const t = localStorage.getItem('pr-try'); if (t) { if (!avoid.includes(t)) avoid.push(t); localStorage.setItem('pr-avoid', JSON.stringify(avoid)); localStorage.removeItem('pr-try'); } }
+let crashedBefore = false;
+{
+  let t = null; try { t = JSON.parse(localStorage.getItem('pr-try') || 'null'); } catch (e) {}
+  if (t && t.key && (isPhone || t.phase === 'loading')) { if (!avoid.includes(t.key)) avoid.push(t.key); crashedBefore = true; localStorage.setItem('pr-avoid', JSON.stringify(avoid)); }
+  localStorage.removeItem('pr-try');
+}
+function plan() {
+  const q = settings.quality === 'auto' ? 'best' : settings.quality;
+  const gpu = settings.engine === 'gpu' || (settings.engine === 'auto' && !isPhone);
+  const keys = [...(gpu ? ['GPU:fp32'] : []), ...(LADDERS[q] || LADDERS.best).map((d) => 'CPU:' + d)].filter((k) => !avoid.includes(k));
+  return keys.length ? keys : ['CPU:q8'];
+}
+const cores = navigator.hardwareConcurrency || 2;
+// Playback engine: up to 4 threads when the page is cross-origin isolated (else ONNX Runtime uses 1).
+const MAIN_THREADS = Math.max(1, Math.min(4, cores));
 let tryKey = null;
 
 // ---------- storage ----------
@@ -34,8 +58,7 @@ const put = (n, v) => store(n, 'readwrite', (s) => s.put(v));
 const del = (n, id) => store(n, 'readwrite', (s) => s.delete(id));
 
 // ---------- voice worker ----------
-let worker = null, nextId = 1, engineName = null, modelReady = false;
-const pending = new Map();
+let engineName = null, modelReady = false, mainEngine = null;
 let audioSecs = 0, genSecs = 0; // measured speed
 const dlFiles = new Map();
 
@@ -44,50 +67,84 @@ function showSpeed() {
   const r = rtf();
   setText('rtf', !r ? '' : r >= 1 ? `Speaking ${r.toFixed(1)}× faster than real time` : `Speaking at ${r.toFixed(1)}× real-time speed`);
 }
-function startWorker() {
-  if (worker) return;
-  worker = new Worker(new URL('./tts-worker.js', import.meta.url), { type: 'module' });
-  worker.onmessage = (e) => {
+// One voice engine = one worker with one copy of the model.
+function makeEngine(threads, plan, onMsg) {
+  const w = new Worker(new URL(`./tts-worker.js?threads=${threads}`, import.meta.url), { type: 'module' });
+  const pend = new Map();
+  const eng = { busy: 0, key: null };
+  let ok, bad; eng.ready = new Promise((a, b) => { ok = a; bad = b; }); eng.ready.catch(() => {});
+  const failAll = (err) => { bad(err); for (const p of pend.values()) p.reject(err); pend.clear(); };
+  let nextId = 1;
+  w.onmessage = (e) => {
     const m = e.data;
-    if (m.type === 'progress') {
-      dlFiles.set(m.file, m); let l = 0, t = 0; for (const f of dlFiles.values()) { l += f.loaded; t += f.total; }
-      $('dlBar').hidden = false; $('dlFill').style.width = (t ? (l / t) * 100 : 0) + '%';
-      setText('engineInfo', `Downloading the voice model: ${(l / 1048576).toFixed(0)} of ${(t / 1048576).toFixed(0)} MB`);
-    } else if (m.type === 'ready') {
-      modelReady = true; engineName = `${m.engine} · ${m.qualityLabel}${m.engine === 'CPU' && m.threads > 1 ? ` (${m.threads} threads)` : ''}`; $('dlBar').hidden = true;
-      setText('engineInfo', `Kokoro on ${engineName}`);
-    } else if (m.type === 'trying') {
-      tryKey = m.key; localStorage.setItem('pr-try', m.key);
-    } else if (m.type === 'note') {
-      setText('engineInfo', m.text);
-    } else if (m.type === 'fatal') {
-      showErr('readErr', 'The voice model couldn’t load: ' + m.message + '. Check your connection, then reload the page.');
-      for (const p of pending.values()) p.reject(new Error(m.message)); pending.clear();
-    } else if (m.type === 'audio' || m.type === 'error') {
-      const p = pending.get(m.id); if (!p) return; pending.delete(m.id);
-      if (m.type === 'error') { p.reject(new Error(m.message)); return; }
-      if (tryKey) { localStorage.removeItem('pr-try'); tryKey = null; }
-      audioSecs += m.pcm.length / m.sr; genSecs += m.genSecs; showSpeed();
-      p.resolve({ pcm: m.pcm, sr: m.sr });
+    if (onMsg) onMsg(m);
+    if (m.type === 'ready') { eng.key = m.key; ok(m); }
+    else if (m.type === 'fatal') failAll(new Error(m.message));
+    else if (m.type === 'audio' || m.type === 'error') {
+      const p = pend.get(m.id); if (!p) return; pend.delete(m.id);
+      if (m.type === 'error') p.reject(new Error(m.message)); else p.resolve(m);
     }
   };
-  worker.onerror = (e) => showErr('readErr', 'The voice engine stopped: ' + (e.message || 'unknown error') + '. Reload the page to try again.');
-  worker.postMessage({ type: 'load', engine: settings.engine, quality: settings.quality, avoid });
+  w.onerror = (e) => { const err = new Error(e.message || 'the voice engine stopped'); failAll(err); if (onMsg) onMsg({ type: 'crash', message: err.message }); };
+  eng.gen = (text, voice, priority = 'high') => {
+    const id = nextId++;
+    const promise = new Promise((resolve, reject) => pend.set(id, { resolve, reject }));
+    eng.busy++; promise.then(() => eng.busy--, () => eng.busy--);
+    w.postMessage({ type: 'gen', id, text, voice, priority, plan });
+    return { id, promise, eng };
+  };
+  eng.cancel = (ids) => {
+    if (!ids.length) return;
+    w.postMessage({ type: 'cancel', ids });
+    for (const id of ids) { const p = pend.get(id); if (p) { pend.delete(id); p.reject(new Error('cancelled')); } }
+  };
+  eng.stop = () => { w.terminate(); failAll(new Error('cancelled')); };
+  w.postMessage({ type: 'load', plan });
+  return eng;
 }
-function gen(text, voice, priority = 'high') {
-  startWorker();
-  const id = nextId++;
-  const promise = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
-  worker.postMessage({ type: 'gen', id, text, voice, priority, engine: settings.engine, quality: settings.quality, avoid });
-  return { id, promise };
+function onMainMsg(m) {
+  if (m.type === 'progress') {
+    dlFiles.set(m.file, m); let l = 0, t = 0; for (const f of dlFiles.values()) { l += f.loaded; t += f.total; }
+    $('dlBar').hidden = false; $('dlFill').style.width = (t ? (l / t) * 100 : 0) + '%';
+    setText('engineInfo', `Downloading the voice model: ${(l / 1048576).toFixed(0)} of ${(t / 1048576).toFixed(0)} MB`);
+  } else if (m.type === 'attempt' || m.type === 'loading') {
+    tryKey = m.key; localStorage.setItem('pr-try', JSON.stringify({ key: m.key, phase: m.type === 'attempt' ? 'download' : 'loading' }));
+    if (m.type === 'loading') setText('engineInfo', 'Starting the voice model…');
+  } else if (m.type === 'ready') {
+    modelReady = true; $('dlBar').hidden = true;
+    engineName = `${m.engine} · ${m.qualityLabel}${m.engine === 'CPU' && m.threads > 1 ? ` (${m.threads} threads)` : ''}`;
+    setText('engineInfo', crashedBefore ? `Kokoro on ${engineName}. The bigger voice model was too much for this device last time, so I’m using this one.` : `Kokoro on ${engineName}`);
+  } else if (m.type === 'note') {
+    setText('engineInfo', m.text);
+  } else if (m.type === 'fatal') {
+    showErr('readErr', 'The voice model couldn’t load: ' + m.message + '. Check your connection, then reload the page.');
+  } else if (m.type === 'crash') {
+    showErr('readErr', 'The voice engine stopped: ' + m.message + '. Reload the page to try again.');
+  } else if (m.type === 'audio') {
+    if (tryKey) { localStorage.removeItem('pr-try'); tryKey = null; }
+    audioSecs += m.pcm.length / m.sr; genSecs += m.genSecs; showSpeed();
+  }
 }
-function cancel(ids) {
-  if (!ids.length || !worker) return;
-  worker.postMessage({ type: 'cancel', ids });
-  for (const id of ids) { const p = pending.get(id); if (p) { pending.delete(id); p.reject(new Error('cancelled')); } }
+function startWorker() {
+  if (!mainEngine) mainEngine = makeEngine(MAIN_THREADS, plan(), onMainMsg);
+  return mainEngine;
+}
+function gen(text, voice, priority = 'high') { return startWorker().gen(text, voice, priority); }
+function cancel(ids) { if (mainEngine) mainEngine.cancel(ids); }
+
+// Export engines on computers with 8 or more cores and the CPU engine. One model copy only uses up
+// to 4 threads, so on bigger machines extra copies (4 threads each) put the idle cores to work. On a
+// 4-core machine a pool measured slower than one 4-thread copy, so it's not used there. Phones don't
+// have the memory, so they export with the playback engine.
+function exportPoolPlan(mainKey) {
+  if (isPhone || cores < 8 || !mainKey || !mainKey.startsWith('CPU:')) return null;
+  const mem = navigator.deviceMemory || 8; // GB; Safari doesn't say, and Chrome caps it at 8
+  const perCopy = mainKey === 'CPU:fp32' ? 1.25 : mainKey === 'CPU:fp16' ? 0.8 : 0.6;
+  const n = Math.min(3, Math.floor(cores / 4), Math.floor((mem * 0.75) / perCopy) - 1); // room for the playback copy
+  if (n < 2) return null;
+  return { n, threads: 4 };
 }
 
-// ---------- audio helpers ----------
 function wavBlob(pcm, sr) {
   const n = pcm.length, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
   const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
@@ -169,7 +226,7 @@ async function openBook(id) {
   $('home').hidden = true; $('reader').hidden = false; window.scrollTo(0, 0);
   history.pushState({ book: id }, '', '#' + id);
   jump(Math.min(p.ch, b.chapters.length - 1), p.seg || 0, false);
-  startWorker();
+  // The voice model loads on Play, not here: if it ever crashes the page, reopening the book won't.
 }
 function closeBook() {
   stopPlayback(); if (exporting) exportStop = true;
@@ -345,41 +402,71 @@ async function exportChapters(list) {
   if (exporting || !book) return;
   exporting = true; exportStop = false;
   $('exportOne').disabled = $('exportAll').disabled = true; $('exportStop').hidden = false; $('exportProg').hidden = false;
-  keepAwake(true); startWorker();
+  keepAwake(true);
   const b = book, voice = settings.voice;
   const work = list.map((c) => ({ c, segs: segments(b.chapters[c].text) }));
-  const totalChars = work.reduce((s, w) => s + w.segs.join(' ').length, 0);
-  let doneChars = 0;
+  const jobs = work.flatMap((w, wi) => w.segs.map((text, i) => ({ wi, i, text })));
+  const totalChars = jobs.reduce((s, j) => s + j.text.length + 1, 0);
+  const engines = [], extras = [];
+  const inflight = new Map(); // job index -> generation
+  const stopped = () => exportStop || book !== b;
   try {
-    for (const w of work) {
-      if (exportStop || book !== b) break;
-      let enc = null, parts = [], sr = 24000;
-      const ids = [];
-      for (let i = 0; i < w.segs.length; i++) {
-        if (exportStop || book !== b) break;
-        setText('exStage', `Chapter ${w.c + 1} of ${b.chapters.length}: part ${i + 1} of ${w.segs.length}`);
-        // Low priority, so listening at the same time stays smooth.
-        const g = gen(w.segs[i], voice, 'low'); ids.push(g.id);
-        const r = await g.promise;
-        sr = r.sr;
-        if (!enc) enc = new lamejs.Mp3Encoder(1, sr, 64);
-        const gap = Math.round(sr * 0.18);
-        const pcm = new Int16Array(r.pcm.length + gap);
-        for (let j = 0; j < r.pcm.length; j++) pcm[j] = Math.max(-1, Math.min(1, r.pcm[j])) * 32767;
-        for (let j = 0; j < pcm.length; j += 1152 * 20) { const d = enc.encodeBuffer(pcm.subarray(j, j + 1152 * 20)); if (d.length) parts.push(new Uint8Array(d)); }
-        doneChars += w.segs[i].length + 1;
-        $('exFill').style.width = (doneChars / totalChars) * 100 + '%';
-        const sp = rtf(); setText('exEta', sp ? `about ${fmtDuration(estimateSeconds(' '.repeat(totalChars - doneChars)) / sp)} to go` : '');
-      }
-      if (exportStop || book !== b) { cancel(ids); break; }
-      if (enc) { const d = enc.flush(); if (d.length) parts.push(new Uint8Array(d)); }
-      const num = String(w.c + 1).padStart(String(b.chapters.length).length, '0');
-      offer(new Blob(parts, { type: 'audio/mpeg' }), safeName(`${b.title} - ${num} ${b.chapters[w.c].title}`) + '.mp3');
+    setText('exStage', 'Getting the voice ready…');
+    const main = startWorker();
+    await main.ready;
+    // The pool's model copies load from the browser's cache, so nothing downloads again. The playback
+    // engine works too until the first copy is ready, then stays free for listening.
+    const pool = exportPoolPlan(main.key);
+    engines.push(main);
+    if (pool) for (let k = 0; k < pool.n; k++) {
+      const e = makeEngine(pool.threads, [main.key], null);
+      extras.push(e);
+      e.ready.then(() => { if (stopped()) return; engines.push(e); const at = engines.indexOf(main); if (at >= 0) engines.splice(at, 1); }, () => {});
     }
-    setText('exStage', exportStop ? 'Stopped.' : (list.length > 1 ? 'All chapters are ready.' : 'Chapter ready.')); setText('exEta', '');
+    // Keep every engine busy (two pieces each) while finished pieces are encoded in order.
+    let next = 0;
+    const fill = () => {
+      while (next < jobs.length && !stopped()) {
+        const e = engines.reduce((a, x) => (x.busy < a.busy ? x : a));
+        if (e.busy >= 2) break;
+        const g = e === main ? gen(jobs[next].text, voice, 'low') : e.gen(jobs[next].text, voice);
+        inflight.set(next++, g);
+      }
+    };
+    const t0 = performance.now(); let doneChars = 0, doneAudio = 0;
+    let enc = null, parts = [], sr = 24000;
+    for (let k = 0; k < jobs.length; k++) {
+      if (stopped()) break;
+      fill();
+      const j = jobs[k], w = work[j.wi];
+      setText('exStage', `Chapter ${w.c + 1} of ${b.chapters.length}: part ${j.i + 1} of ${w.segs.length}${engines.length > 1 || !engines.includes(main) ? ` · ${engines.length} voices working` : ''}`);
+      const g = inflight.get(k); let r;
+      try { r = await g.promise; } catch (e) { if (stopped()) break; if (e && e.message !== 'cancelled' && g.eng !== main) { r = await gen(j.text, voice, 'low').promise; } else throw e; }
+      inflight.delete(k);
+      sr = r.sr;
+      if (!enc) enc = new lamejs.Mp3Encoder(1, sr, 64);
+      const gap = Math.round(sr * 0.18);
+      const pcm = new Int16Array(r.pcm.length + gap);
+      for (let x = 0; x < r.pcm.length; x++) pcm[x] = Math.max(-1, Math.min(1, r.pcm[x])) * 32767;
+      for (let x = 0; x < pcm.length; x += 1152 * 20) { const d = enc.encodeBuffer(pcm.subarray(x, x + 1152 * 20)); if (d.length) parts.push(new Uint8Array(d)); }
+      doneChars += j.text.length + 1; doneAudio += r.pcm.length / sr;
+      $('exFill').style.width = (doneChars / totalChars) * 100 + '%';
+      const wall = (performance.now() - t0) / 1000, sp = wall > 2 ? doneAudio / wall : 0;
+      setText('exEta', sp ? `about ${fmtDuration(estimateSeconds(' '.repeat(totalChars - doneChars)) / sp)} to go (${sp.toFixed(1)}× real time)` : '');
+      if (j.i === w.segs.length - 1) { // chapter finished
+        const d = enc.flush(); if (d.length) parts.push(new Uint8Array(d));
+        const num = String(w.c + 1).padStart(String(b.chapters.length).length, '0');
+        offer(new Blob(parts, { type: 'audio/mpeg' }), safeName(`${b.title} - ${num} ${b.chapters[w.c].title}`) + '.mp3');
+        enc = null; parts = [];
+      }
+    }
+    setText('exStage', stopped() ? 'Stopped.' : (list.length > 1 ? 'All chapters are ready.' : 'Chapter ready.')); setText('exEta', '');
   } catch (e) {
     if (!(e && e.message === 'cancelled')) showErr('readErr', 'Couldn’t finish the audio file: ' + (e && e.message ? e.message : String(e)));
   } finally {
+    const mine = [...inflight.values()].filter((g) => g.eng === mainEngine).map((g) => g.id);
+    cancel(mine);
+    for (const e of extras) e.stop(); // frees their memory
     exporting = false; $('exportOne').disabled = $('exportAll').disabled = false; $('exportStop').hidden = true; keepAwake(false);
   }
 }

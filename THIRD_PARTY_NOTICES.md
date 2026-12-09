@@ -2,7 +2,7 @@
 
 Pocket Reader's own code (`index.html`, `app.js`, `parse.js`, `text.js`, `tts-worker.js`, `sw.js`) is MIT-licensed. See `LICENSE`.
 
-It ships these libraries in `vendor/`, unchanged:
+It ships these libraries in `vendor/`. They are unchanged except `kokoro.web.js`, whose final `export` statement also exports the bundled Transformers.js settings object (`Wg as transformersEnv`) so the app can set the thread count:
 
 | File | Project | License |
 |---|---|---|
